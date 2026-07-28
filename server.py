@@ -55,9 +55,12 @@ async def index():
         status_code=500,
     )
 
+SERVER_VERSION = "single-isolated-v1"  # bump when deploying; check via /health
+
 @app.get("/health")
 async def health():
-    return {"ok": True, "html_present": os.path.exists(HTML_FILE),
+    return {"ok": True, "version": SERVER_VERSION,
+            "html_present": os.path.exists(HTML_FILE),
             "html_files": [os.path.basename(p) for p in glob.glob(os.path.join(_HERE, "*.html"))]}
 
 # Serve static assets that sit next to server.py in the repo — e.g. thumbnail.png
@@ -481,7 +484,10 @@ async def websocket_single(websocket: WebSocket):
     human_seat = 0
 
     # Reset everything for a fresh single player game
-    global players, match, game, tracker, tribute_state
+    # Per-connection game state. These are LOCALS of this handler (not module
+    # globals) so two people playing single-player at the same time each get
+    # their own isolated board. Sharing one global game was what let a second
+    # player's bots move the first player's turn -> "Not your turn!".
     players = [Player(f"Player_{i}", i, i % 2) for i in range(6)]
     match   = None
     game    = None
@@ -538,7 +544,17 @@ async def websocket_single(websocket: WebSocket):
         import asyncio
         if my_gen is None:
             my_gen = round_generation[0]  # fallback for any call site not yet updated
-        while game is not None and gamestarted[0]:
+        # Re-entrancy guard: if a driver is already stepping the bots, a second
+        # scheduled task must NOT run — two concurrent loops interleave across the
+        # awaits below and double-step the turn, which skips the human's seat and
+        # produces the "Not your turn!" desync. The running loop already handles
+        # every consecutive bot turn until it reaches the human, so redundant
+        # tasks can just return.
+        if bot_running[0]:
+            return
+        bot_running[0] = True
+        try:
+          while game is not None and gamestarted[0]:
             if round_generation[0] != my_gen:
                 return  # a new round has started since this task began — stop, it's stale
             if tribute_state is not None:
@@ -572,7 +588,13 @@ async def websocket_single(websocket: WebSocket):
             seat = game.current_turn
             bot_player = players[seat]
 
-            chosen = bot_choose_play(bot_player, game, tracker, players)
+            try:
+                chosen = bot_choose_play(bot_player, game, tracker, players)
+            except Exception as e:
+                # A bot decision must never freeze the turn. Fall back to a pass
+                # so play continues and the human still gets their turn.
+                print(f"⚠️ bot_choose_play error for seat {seat}: {e}")
+                chosen = None
             if chosen:
                 success, _ = process_player_action(game, bot_player, chosen, tracker)
                 if success:
@@ -590,8 +612,11 @@ async def websocket_single(websocket: WebSocket):
                 await broadcast_local({"type": "passed", "seat": bot_player.position})
                 await broadcast_local({"type": "action_result", "success": True, "message": "Bot passed."})
                 await broadcast_state_local()
+        finally:
+            bot_running[0] = False
 
     gamestarted = [False]
+    bot_running = [False]   # guard: only ONE play_bot_turns driver runs at a time
     ui_ready = asyncio.Event()   # set when the client's tribute overlay clears
     round_generation = [0]  # bumped every time a new round is dealt; stale bot tasks check this and bail out
 
@@ -685,7 +710,7 @@ async def websocket_single(websocket: WebSocket):
         # difference when the human lost (or was a giver) is that there's no
         # card for them to pick, so every pair is pre-resolved below and the
         # client shows the same walkthrough minus the "select a card" prompt.
-        global tribute_state
+        nonlocal tribute_state
         tribute_state = {
             "pairs": [
                 {
@@ -766,7 +791,7 @@ async def websocket_single(websocket: WebSocket):
             await play_bot_turns(my_gen)
 
     async def check_tribute_complete_local():
-        global tribute_state
+        nonlocal tribute_state
         if tribute_state and all(p["resolved"] for p in tribute_state["pairs"]):
             num_pairs = len(tribute_state["pairs"])
             tribute_state = None
@@ -777,7 +802,7 @@ async def websocket_single(websocket: WebSocket):
             asyncio.create_task(_delayed_bot_turns(round_generation[0], round_begin_delay_seconds(num_pairs)))
 
     async def start_single_round(suppress_bots=False):
-        global game, tracker, tribute_state
+        nonlocal game, tracker, tribute_state
         round_generation[0] += 1  # invalidate any still-running bot task from the previous round
         round_ending[0] = False
         tribute_state = None
