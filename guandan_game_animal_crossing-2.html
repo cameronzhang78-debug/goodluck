@@ -4,6 +4,13 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Guan Dan</title>
+<meta property="og:title" content="Guan-dan 掼蛋">
+<meta property="og:description" content="Play Guan Dan with friends — a 6-player card game.">
+<meta property="og:image" content="https://gaun-dan.onrender.com/thumbnail.png">
+<meta property="og:url" content="https://gaun-dan.onrender.com/">
+<meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://gaun-dan.onrender.com/thumbnail.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Jersey+10&family=Jersey+25&display=swap" rel="stylesheet">
 <style>
@@ -472,7 +479,7 @@ var wsBase;
   }
   var endpoint = wsBase + (gameMode === 'single' ? '/ws/single' : '/ws/auto');
   ws = new WebSocket(endpoint);
-  
+
   ws.onopen = function() {
     console.log('WS connected!');
     statusMsg = gameMode === 'single' ? 'Starting game...' : 'Connected! Waiting for others...';

@@ -60,6 +60,21 @@ async def health():
     return {"ok": True, "html_present": os.path.exists(HTML_FILE),
             "html_files": [os.path.basename(p) for p in glob.glob(os.path.join(_HERE, "*.html"))]}
 
+# Serve static assets that sit next to server.py in the repo — e.g. thumbnail.png
+# (the link-preview image) and the background .mp3. Registered after the routes
+# above so "/", "/health" and the /ws/* sockets always win; only safe file types
+# are served and path traversal is blocked.
+_ASSET_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".mp3", ".ogg", ".css", ".js"}
+
+@app.get("/{fname:path}")
+async def asset(fname: str):
+    safe = os.path.normpath(os.path.join(_HERE, fname))
+    if (safe.startswith(_HERE + os.sep)
+            and os.path.isfile(safe)
+            and os.path.splitext(safe)[1].lower() in _ASSET_EXT):
+        return FileResponse(safe)
+    return JSONResponse({"error": "not found"}, status_code=404)
+
 # ── LOBBY STATE ───────────────────────────────────────────────────────────────
 connections: dict[int, WebSocket] = {}
 bot_seats: set[int] = set()            # seats whose players disconnected — now driven by a bot
