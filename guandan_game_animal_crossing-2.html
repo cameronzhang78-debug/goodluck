@@ -464,10 +464,15 @@ function connectWS() {
     try { ws.onclose = null; ws.onerror = null; ws.onmessage = null; ws.close(); } catch (e) {}
     ws = null;
   }
-  var endpoint = gameMode === 'single'
-    ? 'ws://localhost:8000/ws/single'
-    : 'ws://localhost:8000/ws/auto';
+var wsBase;
+  if (location.protocol === 'file:' || !location.host) {
+    wsBase = 'ws://localhost:8000';
+  } else {
+    wsBase = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;
+  }
+  var endpoint = wsBase + (gameMode === 'single' ? '/ws/single' : '/ws/auto');
   ws = new WebSocket(endpoint);
+  
   ws.onopen = function() {
     console.log('WS connected!');
     statusMsg = gameMode === 'single' ? 'Starting game...' : 'Connected! Waiting for others...';
