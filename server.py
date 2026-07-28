@@ -29,6 +29,37 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Serve the game client from the same server, so the deployed app is a single
+# URL: visiting it loads the page, and the page opens its WebSocket back to the
+# same host (no separate static host, no CORS). Keep the .html file next to this
+# server file.
+import os, glob
+from fastapi.responses import FileResponse, JSONResponse
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+HTML_FILE = os.path.join(_HERE, "guandan_game_animal_crossing.html")
+
+@app.get("/")
+async def index():
+    # Prefer the known client file; if it was renamed, fall back to any .html
+    # sitting next to this server so the page is still served. Only if there's
+    # genuinely no HTML in the repo do we report the real problem.
+    if os.path.exists(HTML_FILE):
+        return FileResponse(HTML_FILE)
+    others = sorted(glob.glob(os.path.join(_HERE, "*.html")))
+    if others:
+        return FileResponse(others[0])
+    return JSONResponse(
+        {"error": "No game .html file was found next to server.py in the repo. "
+                  "Commit guandan_game_animal_crossing.html to the repo root."},
+        status_code=500,
+    )
+
+@app.get("/health")
+async def health():
+    return {"ok": True, "html_present": os.path.exists(HTML_FILE),
+            "html_files": [os.path.basename(p) for p in glob.glob(os.path.join(_HERE, "*.html"))]}
+
 # ── LOBBY STATE ───────────────────────────────────────────────────────────────
 connections: dict[int, WebSocket] = {}
 bot_seats: set[int] = set()            # seats whose players disconnected — now driven by a bot
