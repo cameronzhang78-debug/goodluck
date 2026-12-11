@@ -56,7 +56,7 @@ async def index():
         status_code=500,
     )
 
-SERVER_VERSION = "single-isolated-v1"  # bump when deploying; check via /health
+SERVER_VERSION = "table-redesign-v1"  # bump when deploying; check via /health
 
 @app.get("/health")
 async def health():
