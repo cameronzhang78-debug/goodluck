@@ -1,0 +1,17 @@
+<svg preserveAspectRatio="none" overflow="visible" style="display: block;" width="987.271" height="644.462" viewBox="0 0 987.271 644.462" fill="none" xmlns="http://www.w3.org/2000/svg">
+<g id="Ellipse 2" filter="url(#filter0_fg_0_5)">
+<ellipse cx="493.635" cy="322.231" rx="443.444" ry="272.039" fill="#F0EEF2" fill-opacity="0.1"/>
+</g>
+<defs>
+<filter id="filter0_fg_0_5" x="0" y="0" width="987.271" height="644.462" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+<feFlood flood-opacity="0" result="BackgroundImageFix"/>
+<feBlend mode="normal" in="SourceGraphic" in2="BackgroundImageFix" result="shape"/>
+<feGaussianBlur stdDeviation="1.00383" result="effect1_foregroundBlur_0_5"/>
+<feTurbulence type="fractalNoise" baseFrequency="0.24904513359069824 0.24904513359069824" numOctaves="3" seed="4443" />
+<feDisplacementMap in="effect1_foregroundBlur_0_5" scale="100.38341522216797" xChannelSelector="R" yChannelSelector="G" result="displacedImage" width="100%" height="100%" />
+<feMerge result="effect2_texture_0_5">
+<feMergeNode in="displacedImage"/>
+</feMerge>
+</filter>
+</defs>
+</svg>

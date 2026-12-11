@@ -44,11 +44,12 @@ async def index():
     # Prefer the known client file; if it was renamed, fall back to any .html
     # sitting next to this server so the page is still served. Only if there's
     # genuinely no HTML in the repo do we report the real problem.
+    # no-cache: browsers must re-check the HTML every load, so edits show up on refresh
     if os.path.exists(HTML_FILE):
-        return FileResponse(HTML_FILE)
+        return FileResponse(HTML_FILE, headers={"Cache-Control": "no-cache"})
     others = sorted(glob.glob(os.path.join(_HERE, "*.html")))
     if others:
-        return FileResponse(others[0])
+        return FileResponse(others[0], headers={"Cache-Control": "no-cache"})
     return JSONResponse(
         {"error": "No game .html file was found next to server.py in the repo. "
                   "Commit guandan_game_animal_crossing.html to the repo root."},
@@ -77,18 +78,6 @@ async def asset(fname: str):
             and os.path.splitext(safe)[1].lower() in _ASSET_EXT):
         return FileResponse(safe)
     return JSONResponse({"error": "not found"}, status_code=404)
-
-# ── LOBBY STATE ───────────────────────────────────────────────────────────────
-connections: dict[int, WebSocket] = {}
-bot_seats: set[int] = set()            # seats whose players disconnected — now driven by a bot
-
-players: list[Player] = []
-match: MatchSession | None = None     # tracks rounds/high-card progression across the whole match
-game: GameSession | None = None       # the CURRENT round's live trick-taking session
-tracker: FinishTracker | None = None  # finish order tracker for the current round
-
-# Tribute state for the round currently being set up (None when no tribute pending)
-tribute_state: dict | None = None
 
 # tribute_complete can arrive at the server well before the client has
 # finished walking through its own sequential tribute display (each pair
@@ -121,82 +110,8 @@ def round_begin_delay_seconds(num_pairs: int) -> float:
     total_ms = TEAM_WON_MS + per_pair_ms * max(num_pairs, 1) + ROUND_BEGINS_BANNER_MS + ROUND_BEGIN_SAFETY_MARGIN_MS
     return total_ms / 1000.0
 
-round_lock_until: float = 0.0
 BOT_MOVE_DELAY: float = 1.3   # seconds a bot "thinks" before each move, for a natural pace
 
-
-# ── BROADCAST HELPERS ─────────────────────────────────────────────────────────
-
-async def broadcast(message: dict):
-    data = json.dumps(message)
-    for ws in connections.values():
-        try:
-            await ws.send_text(data)
-        except Exception:
-            pass
-
-
-async def send_to(seat: int, message: dict):
-    ws = connections.get(seat)
-    if ws:
-        await ws.send_text(json.dumps(message))
-
-
-async def broadcast_game_state():
-    """Send each player the full game state, hiding everyone else's hand."""
-    if game is None:
-        return
-    for seat, ws in connections.items():
-        state = {
-            "type": "game_state",
-            "current_turn": game.current_turn,
-            "wild_rank": game.wild_rank,
-            "round_number": match.round_number if match else 1,
-            "team_scores": {
-                "0": match.RANK_SEQUENCE[match.team_scores[0]] if match else 2,
-                "1": match.RANK_SEQUENCE[match.team_scores[1]] if match else 2,
-            },
-            "table_hand": [c.to_dict() for c in game.table_hand],
-            "highest_play_player": (
-                game.highest_play_player.name if game.highest_play_player else None
-            ),
-            "players": [
-                {
-                    "name": p.name,
-                    "position": p.position,
-                    "team": p.team,
-                    "hand_count": len(p.hand),
-                    "hand": [c.to_dict() for c in p.hand] if p.position == seat else [],
-                }
-                for p in players
-            ],
-            "rankings": [p.name for p in tracker.rankings] if tracker else [],
-            "your_seat": seat,
-        }
-        try:
-            await ws.send_text(json.dumps(state))
-        except Exception:
-            pass
-
-
-async def broadcast_tribute_state():
-    if tribute_state is None:
-        return
-    pairs_view = [
-        {
-            "giver_seat":    p["giver_seat"],
-            "receiver_seat": p["receiver_seat"],
-            "resolved":      p["resolved"],
-            "given":         True,
-            "tribute_card":  p.get("tribute_card"),
-            "return_card":   p.get("return_card"),
-        }
-        for p in tribute_state["pairs"]
-    ]
-    await broadcast({"type": "tribute_state", "pairs": pairs_view})
-
-
-# ── ROUND / MATCH FLOW ────────────────────────────────────────────────────────
 
 def reset_card_ids():
     # Intentionally a no-op. Card ids used to restart at 0 every round, which
@@ -207,215 +122,6 @@ def reset_card_ids():
     pass
 
 
-async def start_match():
-    global match, players
-    match = MatchSession(players)
-    await start_round(first_round=True)
-
-
-async def start_round(first_round=False):
-    global game, tracker
-
-    reset_card_ids()
-    match.start_new_round()
-    game = match.game
-    tracker = FinishTracker()
-
-    await broadcast({
-        "type": "round_start",
-        "round_number": match.round_number,
-        "wild_rank": match.current_high_card,
-        "first_round": first_round,
-    })
-    await broadcast_game_state()
-
-
-async def begin_tribute_phase(previous_rankings):
-    """
-    Deal new round first, THEN do tribute on the fresh hands.
-    """
-    global tribute_state, game, tracker
-
-    pairs = match.calculate_tribute_pairs(previous_rankings)
-
-    # DEBUG: force a genuine DOUBLE tribute every round (same pair shape as a
-    # real 1st+2nd+3rd sweep), regardless of what the natural rules produced.
-    pairs = [
-        {"giver": previous_rankings[5], "receiver": previous_rankings[0]},
-        {"giver": previous_rankings[4], "receiver": previous_rankings[1]},
-    ]
-    print("🔧 DEBUG: Forcing DOUBLE tribute (always)")
-
-    # Check joker escape
-    all_givers = [players[pr["giver"].position] for pr in pairs]
-    if match.can_reject_tribute(pairs, all_givers):
-        await broadcast({"type": "tribute_none", "message": "Tribute escaped!"})
-        await start_round()
-        return
-
-    # Deal the new round NOW so players have cards during tribute
-    reset_card_ids()
-    match.start_new_round()
-    game = match.game
-    tracker = FinishTracker()
-
-    # Send round_start so frontend knows new cards are coming
-    await broadcast({
-        "type": "round_start",
-        "round_number": match.round_number,
-        "wild_rank": match.current_high_card,
-        "first_round": False,
-    })
-
-    # Build tribute state
-    tribute_state = {
-        "pairs": [
-            {
-                "giver_seat":    pr["giver"].position,
-                "receiver_seat": pr["receiver"].position,
-                "tribute_card":  None,
-                "return_card":   None,
-                "resolved":      False,
-            }
-            for pr in pairs
-        ]
-    }
-
-    # Auto-give each loser's highest card to winner
-    for i, pr in enumerate(pairs):
-        giver    = players[pr["giver"].position]
-        receiver = players[pr["receiver"].position]
-        highest  = match.get_highest_card(giver, match.current_high_card)
-        if highest:
-            giver.hand = [c for c in giver.hand if c.id != highest.id]
-            receiver.hand.append(highest)
-            tribute_state["pairs"][i]["tribute_card"] = highest.to_dict()
-            print(f"🎁 {giver.name} gave {highest} to {receiver.name}. Receiver has {len(receiver.hand)} cards")
-
-    await broadcast({
-        "type": "tribute_begin",
-        "pairs": [
-            {
-                "giver_seat":    p["giver_seat"],
-                "receiver_seat": p["receiver_seat"],
-                "tribute_card":  p["tribute_card"],
-                "resolved":      p["resolved"],
-                "return_card":   p.get("return_card"),
-            }
-            for p in tribute_state["pairs"]
-        ],
-        "message": "Tribute! Winner: select a card (under Jack) to return.",
-    })
-    await broadcast_game_state()
-
-
-async def handle_tribute_action(seat: int, msg: dict):
-    """
-    Only one action needed: tribute_return (receiver picks card to give back).
-    The give step is automatic in begin_tribute_phase.
-    """
-    global tribute_state
-
-    if tribute_state is None:
-        await send_to(seat, {"type": "error", "message": "No tribute pending."})
-        return
-
-    action = msg.get("action")
-
-    if action == "tribute_return":
-        pair_entry = next(
-            (p for p in tribute_state["pairs"]
-             if p["receiver_seat"] == seat and not p["resolved"]),
-            None
-        )
-        if pair_entry is None:
-            await send_to(seat, {"type": "error", "message": "You are not a tribute receiver."})
-            return
-
-        card_id = msg.get("card_id")
-        receiver = players[seat]
-        giver    = players[pair_entry["giver_seat"]]
-
-        return_card = next((c for c in receiver.hand if c.id == card_id), None)
-        if return_card is None:
-            await send_to(seat, {"type": "error", "message": "Card not found in your hand."})
-            return
-
-        if not match.is_valid_tribute_return(return_card, match.current_high_card):
-            await send_to(seat, {
-                "type": "error",
-                "message": "Must return a card ranked 10 or lower, not the wild card or a joker."
-            })
-            return
-
-        receiver.hand = [c for c in receiver.hand if c.id != return_card.id]
-        giver.hand.append(return_card)
-        pair_entry["resolved"] = True
-        pair_entry["return_card"] = return_card.to_dict()
-
-        print(f"🎁 Tribute return: {receiver.name} -> {giver.name}: {return_card}")
-
-        await broadcast({
-            "type": "tribute_result",
-            "success": True,
-            "message": f"{receiver.name} returned a card to {giver.name}.",
-        })
-        # Full multi-pair snapshot, so every client sees every pair's cards —
-        # not just the pair the acting player belongs to.
-        await broadcast_tribute_state()
-        await broadcast_game_state()
-        await check_tribute_complete()
-        return
-
-    await send_to(seat, {"type": "error", "message": "Invalid tribute action."})
-
-
-async def check_tribute_complete():
-    global tribute_state, round_lock_until
-
-    if all(p["resolved"] for p in tribute_state["pairs"]):
-        num_pairs = len(tribute_state["pairs"])
-        tribute_state = None
-        round_lock_until = time.monotonic() + round_begin_delay_seconds(num_pairs)
-        await broadcast({"type": "tribute_complete", "message": "Tribute done! Game begins — loser goes first."})
-        await broadcast_game_state()  # send final hands, don't re-deal
-
-
-async def handle_round_end():
-    import asyncio
-    finished = tracker.rankings
-    last_player = next(p for p in players if p not in finished)
-    full_rankings = finished + [last_player]
-
-    match_over = match.advance_round(full_rankings)
-
-    await broadcast({
-        "type": "round_end",
-        "rankings": [p.name for p in full_rankings],
-        "winning_team": full_rankings[0].team,
-        "team_scores": {
-            "0": match.RANK_SEQUENCE[match.team_scores[0]],
-            "1": match.RANK_SEQUENCE[match.team_scores[1]],
-        },
-        "new_high_card": match.current_high_card,
-        "match_over": match_over,
-    })
-
-    if match_over:
-        await broadcast({
-            "type": "match_over",
-            "winner_team": match.winner_team,
-            "message": f"Team {match.winner_team} wins the match!",
-            "final_rankings": [p.name for p in full_rankings],
-        })
-        return
-
-    # Wait a moment for round_end to display before tribute
-    await asyncio.sleep(2.0)
-    # Pass full_rankings (the JUST-finished round's order) to tribute
-    await begin_tribute_phase(full_rankings)
-
-
 # ── WEBSOCKET ENDPOINT ────────────────────────────────────────────────────────
 
 def bot_choose_play(bot_player, game, tracker, all_players):
@@ -424,55 +130,652 @@ def bot_choose_play(bot_player, game, tracker, all_players):
     return bot_ai.choose_play(bot_player, game, tracker, all_players)
 
 
-async def run_bot(seat: int):
-    """Drives a disconnected player's seat for the rest of the match.
 
-    Persists across rounds: the loop is gated on membership in `bot_seats`
-    (cleared only when a fresh match starts), so it keeps playing round after
-    round instead of stopping when the current round's finish tracker fills.
-    Transient states (round-begin lock, pending tribute, between-round resets)
-    are skipped, not treated as reasons to quit."""
-    import asyncio
-    print(f"🤖 Bot taking over seat {seat}")
-    while seat in bot_seats:
-        await asyncio.sleep(BOT_MOVE_DELAY)
-        if seat in connections:                     # human reclaimed the seat
-            bot_seats.discard(seat)
-            break
-        if game is None or tracker is None:          # between rounds / match reset — wait
-            continue
-        if time.monotonic() < round_lock_until:      # let the round-begins banner play out
-            continue
-        if tribute_state is not None:                # a tribute is pending — don't act yet
-            continue
-        if game.current_turn != seat:                # not our turn
-            continue
+# ── NICKNAMES ─────────────────────────────────────────────────────────────────
+# Display names only. Game logic keeps its internal "Player_N" names (the client
+# maps those back to seats), so nicknames travel alongside as a seat -> name map.
+NICKNAME_MAX = 12
 
-        bot_player = players[seat]
-        if not bot_player.hand:                      # already finished this round — wait for next
-            continue
+def clean_name(raw) -> str:
+    """Trim, drop control characters, collapse spaces and cap the length."""
+    if not isinstance(raw, str):
+        return ""
+    raw = "".join(ch for ch in raw if ch.isprintable())
+    return " ".join(raw.split())[:NICKNAME_MAX]
 
-        chosen = bot_choose_play(bot_player, game, tracker, players)
 
-        if chosen:
-            success, msg = process_player_action(game, bot_player, chosen, tracker)
-            if success:
-                await broadcast({"type": "action_result", "success": True, "message": f"Bot_{seat} played."})
-                await broadcast_game_state()
-                if tracker and len(tracker.rankings) == 5:
-                    await handle_round_end()
+# ── ROOMS ─────────────────────────────────────────────────────────────────────
+# Multiplayer tables, keyed by a short code that players share. /ws/auto and
+# /ws/{seat} keep using one "PUBLIC" table, as before.
+import random
+from types import SimpleNamespace
+
+ROOM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ"   # no I/O: easy to read out loud
+rooms: dict = {}
+
+def new_room_code() -> str:
+    while True:
+        code = "".join(random.choice(ROOM_CODE_CHARS) for _ in range(4))
+        if code not in rooms:
+            return code
+
+def get_room(code: str, create: bool = False):
+    room = rooms.get(code)
+    if room is None and create:
+        room = rooms[code] = make_room(code, on_empty=lambda: rooms.pop(code, None))
+    return room
+
+
+def make_room(code: str, on_empty=lambda: None):
+    """Everything one multiplayer table needs. Each room gets its own copy of
+    this state (players, match, tribute, bots), so games in different rooms
+    never touch each other. The functions below are the same as the old
+    module-level ones; `global` became `nonlocal`."""
+    # ── LOBBY STATE ───────────────────────────────────────────────────────────────
+    connections: dict[int, WebSocket] = {}
+    nicknames: dict[int, str] = {}         # seat -> display name chosen in Settings
+    bot_seats: set[int] = set()            # seats whose players disconnected — now driven by a bot
+    ready: set[int] = set()                # seats that pressed Ready in the room screen
+    host_seat: int | None = None           # who made the room (or the next one in, if they leave)
+    turn_limit: int = 120                  # seconds per turn, picked by the host; 0 = no limit
+    avatars: dict[int, int] = {}           # seat -> animal (0 mouse .. 5 monkey), picked in the room
+    round_ready: set[int] = set()          # seats whose tribute overlay has finished (ui_ready)
+    results_ready: set[int] = set()        # seats that pressed Ready on the round-results screen
+
+    players: list[Player] = []
+    match: MatchSession | None = None     # tracks rounds/high-card progression across the whole match
+    game: GameSession | None = None       # the CURRENT round's live trick-taking session
+    tracker: FinishTracker | None = None  # finish order tracker for the current round
+
+    # Tribute state for the round currently being set up (None when no tribute pending)
+    tribute_state: dict | None = None
+
+    round_lock_until: float = 0.0
+
+    # ── BROADCAST HELPERS ─────────────────────────────────────────────────────────
+
+    async def broadcast(message: dict):
+        data = json.dumps(message)
+        for ws in connections.values():
+            try:
+                await ws.send_text(data)
+            except Exception:
+                pass
+
+
+    async def send_to(seat: int, message: dict):
+        ws = connections.get(seat)
+        if ws:
+            await ws.send_text(json.dumps(message))
+
+
+    async def broadcast_game_state():
+        """Send each player the full game state, hiding everyone else's hand."""
+        if game is None:
+            return
+        for seat, ws in connections.items():
+            state = {
+                "type": "game_state",
+                "current_turn": game.current_turn,
+                "wild_rank": game.wild_rank,
+                "round_number": match.round_number if match else 1,
+                "team_scores": {
+                    "0": match.RANK_SEQUENCE[match.team_scores[0]] if match else 2,
+                    "1": match.RANK_SEQUENCE[match.team_scores[1]] if match else 2,
+                },
+                "table_hand": [c.to_dict() for c in game.table_hand],
+                "highest_play_player": (
+                    game.highest_play_player.name if game.highest_play_player else None
+                ),
+                "players": [
+                    {
+                        "name": p.name,
+                        "position": p.position,
+                        "team": p.team,
+                        "hand_count": len(p.hand),
+                        "hand": [c.to_dict() for c in p.hand] if p.position == seat else [],
+                    }
+                    for p in players
+                ],
+                "rankings": [p.name for p in tracker.rankings] if tracker else [],
+                "your_seat": seat,
+                "nicknames": {str(k): v for k, v in nicknames.items() if v},
+                "turn_limit": turn_limit,
+                "avatars": {str(k): v for k, v in avatars.items()},
+            }
+            try:
+                await ws.send_text(json.dumps(state))
+            except Exception:
+                pass
+
+
+    async def broadcast_tribute_state():
+        if tribute_state is None:
+            return
+        pairs_view = [
+            {
+                "giver_seat":    p["giver_seat"],
+                "receiver_seat": p["receiver_seat"],
+                "resolved":      p["resolved"],
+                "given":         True,
+                "tribute_card":  p.get("tribute_card"),
+                "return_card":   p.get("return_card"),
+            }
+            for p in tribute_state["pairs"]
+        ]
+        await broadcast({"type": "tribute_state", "pairs": pairs_view})
+
+
+    # ── ROUND / MATCH FLOW ────────────────────────────────────────────────────────
+
+    async def broadcast_lobby():
+        await broadcast({"type": "lobby", "code": code, "seated": len(connections),
+                         "seats": sorted(connections.keys()),
+                         "names": {str(k): v for k, v in nicknames.items() if v},
+                         "host": host_seat,
+                         "ready": sorted(ready & set(connections.keys())),
+                         "turn_limit": turn_limit,
+                         "avatars": {str(k): v for k, v in avatars.items() if k in connections}})
+
+    async def maybe_start_match():
+        """Start once the table is full AND everyone has pressed Ready."""
+        nonlocal match, game, tracker, tribute_state, players
+        if game is not None or len(connections) < 6 or not set(connections) <= ready:
+            return
+        print("🎮 All 6 players ready — starting match!")
+        match = None
+        game = None
+        tracker = None
+        tribute_state = None
+        bot_seats.clear()          # stop any bot drivers left over from a previous match
+        player_names = [f"Player_{i}" for i in range(6)]
+        players = [Player(player_names[i], i, i % 2) for i in range(6)]
+        await start_match()
+
+    async def start_match():
+        nonlocal match, players
+        match = MatchSession(players)
+        await start_round(first_round=True)
+
+
+    async def start_round(first_round=False):
+        nonlocal game, tracker
+
+        reset_card_ids()
+        match.start_new_round()
+        game = match.game
+        tracker = FinishTracker()
+
+        await broadcast({
+            "type": "round_start",
+            "round_number": match.round_number,
+            "wild_rank": match.current_high_card,
+            "first_round": first_round,
+        })
+        await broadcast_game_state()
+
+
+    async def begin_tribute_phase(previous_rankings):
+        """
+        Deal new round first, THEN do tribute on the fresh hands.
+        """
+        nonlocal tribute_state, game, tracker
+
+        pairs = match.calculate_tribute_pairs(previous_rankings)
+
+        # DEBUG: force a genuine DOUBLE tribute every round (same pair shape as a
+        # real 1st+2nd+3rd sweep), regardless of what the natural rules produced.
+        pairs = [
+            {"giver": previous_rankings[5], "receiver": previous_rankings[0]},
+            {"giver": previous_rankings[4], "receiver": previous_rankings[1]},
+        ]
+        print("🔧 DEBUG: Forcing DOUBLE tribute (always)")
+
+        # Check joker escape
+        all_givers = [players[pr["giver"].position] for pr in pairs]
+        if match.can_reject_tribute(pairs, all_givers):
+            await broadcast({"type": "tribute_none", "message": "Tribute escaped!"})
+            await start_round()
+            return
+
+        # Deal the new round NOW so players have cards during tribute
+        reset_card_ids()
+        match.start_new_round()
+        game = match.game
+        tracker = FinishTracker()
+
+        # Send round_start so frontend knows new cards are coming
+        await broadcast({
+            "type": "round_start",
+            "round_number": match.round_number,
+            "wild_rank": match.current_high_card,
+            "first_round": False,
+        })
+
+        # Build tribute state
+        tribute_state = {
+            "pairs": [
+                {
+                    "giver_seat":    pr["giver"].position,
+                    "receiver_seat": pr["receiver"].position,
+                    "tribute_card":  None,
+                    "return_card":   None,
+                    "resolved":      False,
+                }
+                for pr in pairs
+            ]
+        }
+
+        # Auto-give each loser's highest card to winner
+        for i, pr in enumerate(pairs):
+            giver    = players[pr["giver"].position]
+            receiver = players[pr["receiver"].position]
+            highest  = match.get_highest_card(giver, match.current_high_card)
+            if highest:
+                giver.hand = [c for c in giver.hand if c.id != highest.id]
+                receiver.hand.append(highest)
+                tribute_state["pairs"][i]["tribute_card"] = highest.to_dict()
+                print(f"🎁 {giver.name} gave {highest} to {receiver.name}. Receiver has {len(receiver.hand)} cards")
+
+        await broadcast({
+            "type": "tribute_begin",
+            "pairs": [
+                {
+                    "giver_seat":    p["giver_seat"],
+                    "receiver_seat": p["receiver_seat"],
+                    "tribute_card":  p["tribute_card"],
+                    "resolved":      p["resolved"],
+                    "return_card":   p.get("return_card"),
+                }
+                for p in tribute_state["pairs"]
+            ],
+            "message": "Tribute! Winner: select a card (under Jack) to return.",
+        })
+        await broadcast_game_state()
+
+
+    async def handle_tribute_action(seat: int, msg: dict):
+        """
+        Only one action needed: tribute_return (receiver picks card to give back).
+        The give step is automatic in begin_tribute_phase.
+        """
+        nonlocal tribute_state
+
+        if tribute_state is None:
+            await send_to(seat, {"type": "error", "message": "No tribute pending."})
+            return
+
+        action = msg.get("action")
+
+        if action == "tribute_return":
+            pair_entry = next(
+                (p for p in tribute_state["pairs"]
+                 if p["receiver_seat"] == seat and not p["resolved"]),
+                None
+            )
+            if pair_entry is None:
+                await send_to(seat, {"type": "error", "message": "You are not a tribute receiver."})
+                return
+
+            card_id = msg.get("card_id")
+            receiver = players[seat]
+            giver    = players[pair_entry["giver_seat"]]
+
+            return_card = next((c for c in receiver.hand if c.id == card_id), None)
+            if return_card is None:
+                await send_to(seat, {"type": "error", "message": "Card not found in your hand."})
+                return
+
+            if not match.is_valid_tribute_return(return_card, match.current_high_card):
+                await send_to(seat, {
+                    "type": "error",
+                    "message": "Must return a card ranked 10 or lower, not the wild card or a joker."
+                })
+                return
+
+            receiver.hand = [c for c in receiver.hand if c.id != return_card.id]
+            giver.hand.append(return_card)
+            pair_entry["resolved"] = True
+            pair_entry["return_card"] = return_card.to_dict()
+
+            print(f"🎁 Tribute return: {receiver.name} -> {giver.name}: {return_card}")
+
+            await broadcast({
+                "type": "tribute_result",
+                "success": True,
+                "message": f"{receiver.name} returned a card to {giver.name}.",
+            })
+            # Full multi-pair snapshot, so every client sees every pair's cards —
+            # not just the pair the acting player belongs to.
+            await broadcast_tribute_state()
+            await broadcast_game_state()
+            await check_tribute_complete()
+            return
+
+        await send_to(seat, {"type": "error", "message": "Invalid tribute action."})
+
+
+    async def check_tribute_complete():
+        nonlocal tribute_state, round_lock_until
+
+        if all(p["resolved"] for p in tribute_state["pairs"]):
+            num_pairs = len(tribute_state["pairs"])
+            tribute_state = None
+            # Hold the next round until every connected player has pressed
+            # Ready on their results screen (long safety timeout in case
+            # someone never does).
+            round_ready.clear()
+            round_lock_until = time.monotonic() + max(round_begin_delay_seconds(num_pairs), 600)
+            await broadcast({"type": "tribute_complete", "message": "Tribute done! Game begins — loser goes first."})
+            await broadcast_game_state()  # send final hands, don't re-deal
+
+
+    async def handle_round_end():
+        import asyncio
+        finished = tracker.rankings
+        last_player = next(p for p in players if p not in finished)
+        full_rankings = finished + [last_player]
+
+        match_over = match.advance_round(full_rankings)
+
+        await broadcast({
+            "type": "round_end",
+            "rankings": [p.name for p in full_rankings],
+            "winning_team": full_rankings[0].team,
+            "team_scores": {
+                "0": match.RANK_SEQUENCE[match.team_scores[0]],
+                "1": match.RANK_SEQUENCE[match.team_scores[1]],
+            },
+            "new_high_card": match.current_high_card,
+            "match_over": match_over,
+        })
+
+        if match_over:
+            await broadcast({
+                "type": "match_over",
+                "winner_team": match.winner_team,
+                "message": f"Team {match.winner_team} wins the match!",
+                "final_rankings": [p.name for p in full_rankings],
+            })
+            return
+
+        # Wait a moment for round_end to display before tribute
+        await asyncio.sleep(2.0)
+        # Pass full_rankings (the JUST-finished round's order) to tribute
+        await begin_tribute_phase(full_rankings)
+
+
+    async def run_bot(seat: int):
+        """Drives a disconnected player's seat for the rest of the match.
+
+        Persists across rounds: the loop is gated on membership in `bot_seats`
+        (cleared only when a fresh match starts), so it keeps playing round after
+        round instead of stopping when the current round's finish tracker fills.
+        Transient states (round-begin lock, pending tribute, between-round resets)
+        are skipped, not treated as reasons to quit."""
+        import asyncio
+        print(f"🤖 Bot taking over seat {seat}")
+        while seat in bot_seats:
+            await asyncio.sleep(BOT_MOVE_DELAY)
+            if seat in connections:                     # human reclaimed the seat
+                bot_seats.discard(seat)
+                break
+            if game is None or tracker is None:          # between rounds / match reset — wait
+                continue
+            if time.monotonic() < round_lock_until:      # let the round-begins banner play out
+                continue
+            if tribute_state is not None:                # a tribute is pending — don't act yet
+                continue
+            if game.current_turn != seat:                # not our turn
+                continue
+
+            bot_player = players[seat]
+            if not bot_player.hand:                      # already finished this round — wait for next
+                continue
+
+            chosen = bot_choose_play(bot_player, game, tracker, players)
+
+            if chosen:
+                success, msg = process_player_action(game, bot_player, chosen, tracker)
+                if success:
+                    await broadcast({"type": "action_result", "success": True, "message": f"Bot_{seat} played."})
+                    await broadcast_game_state()
+                    if tracker and len(tracker.rankings) == 5:
+                        await handle_round_end()
+                else:
+                    # Chosen hand was somehow rejected — pass instead.
+                    process_player_action(game, bot_player, None, tracker)
+                    await broadcast({"type": "passed", "seat": seat})
+                    await broadcast_game_state()
             else:
-                # Chosen hand was somehow rejected — pass instead.
                 process_player_action(game, bot_player, None, tracker)
                 await broadcast({"type": "passed", "seat": seat})
+                await broadcast({"type": "action_result", "success": True, "message": f"Bot_{seat} passed."})
                 await broadcast_game_state()
-        else:
-            process_player_action(game, bot_player, None, tracker)
-            await broadcast({"type": "passed", "seat": seat})
-            await broadcast({"type": "action_result", "success": True, "message": f"Bot_{seat} passed."})
-            await broadcast_game_state()
 
-    print(f"🤖 Bot for seat {seat} stopped.")
+        print(f"🤖 Bot for seat {seat} stopped.")
+
+
+    async def websocket_endpoint(websocket: WebSocket, seat: int | None = None):
+        nonlocal players, match, game, tracker, tribute_state, round_lock_until, host_seat, turn_limit
+
+        if seat is not None and (seat < 0 or seat > 5):
+            await websocket.close(code=4000)
+            return
+
+        await websocket.accept()
+        if seat is None:
+            # Pick a seat only once the socket is open, so two players joining at
+            # the same moment can never be handed the same one.
+            if game is not None:
+                await websocket.send_text(json.dumps({"type": "room_error", "message": "That game has already started."}))
+                await websocket.close()
+                return
+            seat = next((s for s in range(6) if s not in connections), None)
+            if seat is None:
+                await websocket.send_text(json.dumps({"type": "room_error", "message": "That room is full."}))
+                await websocket.close()
+                return
+        connections[seat] = websocket
+        nicknames[seat] = clean_name(websocket.query_params.get("name"))
+        ready.discard(seat)
+        taken = {v for k, v in avatars.items() if k in connections and k != seat}
+        avatars[seat] = seat if seat not in taken else next(a for a in range(6) if a not in taken)
+        if host_seat is None or host_seat not in connections:
+            host_seat = seat
+        print(f"✅ Player connected at seat {seat}. ({len(connections)}/6 seated)")
+
+        await send_to(seat, {"type": "seated", "seat": seat, "code": code})
+        await broadcast_lobby()
+
+        try:
+            while True:
+                raw = await websocket.receive_text()
+                msg = json.loads(raw)
+                action = msg.get("action")
+
+                if action == "set_name":
+                    # Renamed in Settings while connected: tell everyone.
+                    nicknames[seat] = clean_name(msg.get("name"))
+                    if game is None:
+                        await broadcast_lobby()
+                    else:
+                        await broadcast_game_state()
+                    continue
+
+                if action in ("tribute_return",):
+                    await handle_tribute_action(seat, msg)
+                    continue
+
+                # ── Room screen (before the match starts) ──
+                if game is None and action == "take_seat":
+                    # Move to any open seat (teams are seat parity, so this is
+                    # also how you switch team). Your animal and Ready come along.
+                    target = msg.get("seat")
+                    if not isinstance(target, int) or not 0 <= target < 6 or target in connections:
+                        await send_to(seat, {"type": "error", "message": "That seat is taken."})
+                        continue
+                    old = seat
+                    connections[target] = connections.pop(old)
+                    nicknames[target] = nicknames.pop(old, "")
+                    if old in avatars:
+                        avatars[target] = avatars.pop(old)
+                    if old in ready:
+                        ready.discard(old); ready.add(target)
+                    if host_seat == old:
+                        host_seat = target
+                    seat = target
+                    await send_to(seat, {"type": "seated", "seat": seat, "code": code})
+                    await broadcast_lobby()
+                    continue
+                if game is None and action == "set_avatar":
+                    av = msg.get("avatar")
+                    taken = {v for k, v in avatars.items() if k in connections and k != seat}
+                    if isinstance(av, int) and 0 <= av < 6 and av not in taken:
+                        avatars[seat] = av
+                        await broadcast_lobby()
+                    continue
+                if game is None and action == "set_ready":
+                    if msg.get("ready", True):
+                        ready.add(seat)
+                    else:
+                        ready.discard(seat)
+                    await broadcast_lobby()
+                    await maybe_start_match()
+                    continue
+                if game is None and action == "set_turn_limit":
+                    if seat == host_seat and msg.get("seconds") in (0, 60, 120):
+                        turn_limit = msg["seconds"]
+                        await broadcast_lobby()
+                    continue
+
+                if action == "results_ready":
+                    # Pressed Ready on the round-results screen. Once every
+                    # player still connected has, everyone moves on together.
+                    results_ready.add(seat)
+                    humans = set(connections) - bot_seats
+                    await broadcast({"type": "results_ready", "ready": sorted(results_ready & humans),
+                                     "needed": len(humans)})
+                    if humans <= results_ready:
+                        results_ready.clear()
+                        await broadcast({"type": "round_go"})
+                    continue
+
+                if action == "ui_ready":
+                    # Purely a UI notification ("my post-round overlay finished"),
+                    # not a game action — it must skip the turn/tribute guards
+                    # below, which would otherwise reject it with "Not your turn!"
+                    round_ready.add(seat)
+                    humans = set(connections) - bot_seats
+                    if humans <= round_ready:
+                        round_lock_until = 0.0
+                    continue
+
+                if game is None:
+                    await send_to(seat, {"type": "error", "message": "Game hasn't started yet."})
+                    continue
+
+                if tribute_state is not None:
+                    await send_to(seat, {"type": "error", "message": "Resolve tribute before playing."})
+                    continue
+
+                if time.monotonic() < round_lock_until:
+                    await send_to(seat, {"type": "error", "message": "Waiting for everyone to press Ready."})
+                    continue
+
+                if game.current_turn != seat:
+                    await send_to(seat, {
+                        "type": "error",
+                        "message": f"Not your turn! It's Player_{game.current_turn}'s turn."
+                    })
+                    continue
+
+                current_player = players[seat]
+
+                if action == "pass":
+                    success, message = process_player_action(
+                        game, current_player, chosen_cards=None, tracker=tracker
+                    )
+                    if not success:
+                        await send_to(seat, {"type": "error", "message": message})
+                        continue
+                    await broadcast({"type": "action_result", "success": success, "message": message})
+                    await broadcast({"type": "passed", "seat": seat})
+                    await broadcast_game_state()
+
+                elif action == "play":
+                    card_ids = set(msg.get("card_ids", []))
+
+                    if not card_ids:
+                        await send_to(seat, {"type": "error", "message": "No cards selected."})
+                        continue
+
+                    chosen = [c for c in current_player.hand if c.id in card_ids]
+
+                    if len(chosen) != len(card_ids):
+                        await send_to(seat, {
+                            "type": "error",
+                            "message": "Some selected cards weren't found in your hand."
+                        })
+                        continue
+
+                    # DEBUG
+                    from guan_dan import get_hand_type_and_power as ghtp
+                    hand_type, hand_power = ghtp(chosen, game.wild_rank)
+                    print(f"🃏 Seat {seat} plays: {[str(c)+('(wild)' if c.is_wild else '') for c in chosen]}")
+                    print(f"   wild_rank={game.wild_rank}, hand_type={hand_type}, power={hand_power}")
+                    print(f"   table_hand={[str(c) for c in game.table_hand]}")
+
+                    success, message = process_player_action(
+                        game, current_player, chosen_cards=chosen, tracker=tracker
+                    )
+
+                    await broadcast({"type": "action_result", "success": success, "message": message})
+
+                    if success:
+                        await broadcast_game_state()
+                        if len(tracker.rankings) == 5:
+                            await handle_round_end()
+                    else:
+                        await send_to(seat, {"type": "error", "message": message})
+
+                else:
+                    await send_to(seat, {"type": "error", "message": f"Unknown action: {action}"})
+
+        except WebSocketDisconnect:
+            print(f"❌ Player at seat {seat} disconnected.")
+            if connections.get(seat) is websocket:
+                del connections[seat]
+            if not connections:
+                # Nobody left: stop any bot drivers and forget the room, so bots
+                # don't play on forever at an empty table.
+                bot_seats.clear()
+                on_empty()
+                return
+            if game is None:
+                nicknames.pop(seat, None)
+                avatars.pop(seat, None)
+                ready.discard(seat)
+                if host_seat == seat:     # hand hosting to the lowest seat still here
+                    host_seat = min(connections) if connections else None
+                await broadcast_lobby()   # still in the room screen: just update the seat list
+                return
+            await broadcast({
+                "type": "player_disconnected",
+                "seat": seat,
+                "message": f"Player_{seat} disconnected. A bot has taken their seat."
+            })
+            # Hand the seat to a bot for the rest of the match. run_bot persists
+            # across rounds (gated on bot_seats), so we only spawn one driver per
+            # seat even if a later round is still in progress.
+            if game is not None and seat not in bot_seats:
+                import asyncio
+                bot_seats.add(seat)
+                asyncio.create_task(run_bot(seat))
+
+    return SimpleNamespace(code=code, join=websocket_endpoint,
+                           connections=connections,
+                           started=lambda: game is not None)
 
 
 @app.websocket("/ws/single")
@@ -482,6 +785,7 @@ async def websocket_single(websocket: WebSocket):
 
     await websocket.accept()
     human_seat = 0
+    human_name = clean_name(websocket.query_params.get("name"))
 
     # Reset everything for a fresh single player game
     # Per-connection game state. These are LOCALS of this handler (not module
@@ -531,6 +835,7 @@ async def websocket_single(websocket: WebSocket):
             ],
             "rankings": [p.name for p in tracker.rankings] if tracker else [],
             "your_seat": human_seat,
+            "nicknames": {str(human_seat): human_name} if human_name else {},
         }
         await send(state)
 
@@ -622,7 +927,7 @@ async def websocket_single(websocket: WebSocket):
 
     round_ending = [False]  # guard against double round-end
 
-    async def handle_round_end_local():
+    async def handle_round_end_local(forced_rankings=None):
         import asyncio, sys
         if round_ending[0]:
             print("⚠️ handle_round_end_local called twice, ignoring")
@@ -637,6 +942,8 @@ async def websocket_single(websocket: WebSocket):
         remaining = [p for p in players if p not in finished]
         remaining.sort(key=lambda p: len(p.hand))
         full_rankings = finished + remaining
+        if forced_rankings:              # TEST TRIBUTE (temporary): fixed finishing order
+            full_rankings = forced_rankings
         match_over = match.advance_round(full_rankings)
         await broadcast_local({
             "type": "round_end",
@@ -782,7 +1089,9 @@ async def websocket_single(websocket: WebSocket):
         # every round.
         ui_ready.clear()
         try:
-            await asyncio.wait_for(ui_ready.wait(), timeout=delay_seconds)
+            # The results screen now waits for the player's Ready, so allow
+            # a long time before the fallback kicks in.
+            await asyncio.wait_for(ui_ready.wait(), timeout=max(delay_seconds, 600))
         except asyncio.TimeoutError:
             pass
         if round_generation[0] != my_gen:
@@ -832,6 +1141,11 @@ async def websocket_single(websocket: WebSocket):
             msg  = json.loads(raw)
             action = msg.get("action")
 
+            if action == "set_name":
+                human_name = clean_name(msg.get("name"))
+                await broadcast_state_local()
+                continue
+
             # Handle tribute actions
             if action == "tribute_return":
                 if tribute_state is None:
@@ -856,6 +1170,25 @@ async def websocket_single(websocket: WebSocket):
                     await send({"type": "tribute_result", "success": True, "message": "You returned a card."})
                     await broadcast_tribute_state_local()
                     await check_tribute_complete_local()
+                continue
+
+            # TEST TRIBUTE (temporary, remove later): end the round right now
+            # with the human in 1st place so they receive a tribute and have
+            # to pick a card to send back.
+            if action == "debug_tribute":
+                if game is None or tribute_state is not None or round_ending[0]:
+                    await send({"type": "error", "message": "Can't test tribute right now."})
+                    continue
+                print("🧪 TEST TRIBUTE requested")
+                gamestarted[0] = False
+                order = [players[human_seat]] + [p for p in players if p.position != human_seat]
+                asyncio.create_task(handle_round_end_local(forced_rankings=order))
+                continue
+
+            if action == "results_ready":
+                # Single player: you're the only one who has to be ready.
+                await send({"type": "results_ready", "ready": [human_seat], "needed": 1})
+                await send({"type": "round_go"})
                 continue
 
             if action == "ui_ready":
@@ -911,142 +1244,31 @@ async def websocket_single(websocket: WebSocket):
         gamestarted[0] = False
 
 
-@app.websocket("/ws/auto")
-async def websocket_auto(websocket: WebSocket):
-    """Automatically assigns the next available seat."""
-    taken = set(connections.keys())
-    seat = next((s for s in range(6) if s not in taken), None)
-    if seat is None:
+@app.websocket("/ws/room/new")
+async def websocket_room_new(websocket: WebSocket):
+    """Create a room with a fresh code and take the first seat in it."""
+    room = get_room(new_room_code(), create=True)
+    await room.join(websocket)
+
+
+@app.websocket("/ws/room/{code}")
+async def websocket_room_join(websocket: WebSocket, code: str):
+    """Join an existing room by its code."""
+    room = rooms.get(code.strip().upper())
+    if room is None:
         await websocket.accept()
-        await websocket.send_text(json.dumps({"type": "error", "message": "Game is full."}))
+        await websocket.send_text(json.dumps({"type": "room_error", "message": "No room with that code."}))
         await websocket.close()
         return
-    await websocket_endpoint(websocket, seat)
+    await room.join(websocket)
+
+
+@app.websocket("/ws/auto")
+async def websocket_auto(websocket: WebSocket):
+    """Automatically assigns the next available seat at the public table."""
+    await get_room("PUBLIC", create=True).join(websocket)
 
 
 @app.websocket("/ws/{seat}")
-async def websocket_endpoint(websocket: WebSocket, seat: int):
-    global players, match, game, tracker, tribute_state, round_lock_until
-
-    if seat < 0 or seat > 5:
-        await websocket.close(code=4000)
-        return
-
-    await websocket.accept()
-    connections[seat] = websocket
-    print(f"✅ Player connected at seat {seat}. ({len(connections)}/6 seated)")
-
-    await send_to(seat, {"type": "seated", "seat": seat})
-    await broadcast({"type": "lobby", "seated": len(connections)})
-
-    if len(connections) == 6:
-        print("🎮 All 6 players connected — starting match!")
-        # Always reset for a fresh game
-        match = None
-        game = None
-        tracker = None
-        tribute_state = None
-        bot_seats.clear()          # stop any bot drivers left over from a previous match
-        player_names = [f"Player_{i}" for i in range(6)]
-        players = [Player(player_names[i], i, i % 2) for i in range(6)]
-        await start_match()
-
-    try:
-        while True:
-            raw = await websocket.receive_text()
-            msg = json.loads(raw)
-            action = msg.get("action")
-
-            if action in ("tribute_return",):
-                await handle_tribute_action(seat, msg)
-                continue
-
-            if action == "ui_ready":
-                # Purely a UI notification ("my post-round overlay finished"),
-                # not a game action — it must skip the turn/tribute guards
-                # below, which would otherwise reject it with "Not your turn!"
-                round_lock_until = 0.0
-                continue
-
-            if game is None:
-                await send_to(seat, {"type": "error", "message": "Game hasn't started yet."})
-                continue
-
-            if tribute_state is not None:
-                await send_to(seat, {"type": "error", "message": "Resolve tribute before playing."})
-                continue
-
-            if game.current_turn != seat:
-                await send_to(seat, {
-                    "type": "error",
-                    "message": f"Not your turn! It's Player_{game.current_turn}'s turn."
-                })
-                continue
-
-            current_player = players[seat]
-
-            if action == "pass":
-                success, message = process_player_action(
-                    game, current_player, chosen_cards=None, tracker=tracker
-                )
-                if not success:
-                    await send_to(seat, {"type": "error", "message": message})
-                    continue
-                await broadcast({"type": "action_result", "success": success, "message": message})
-                await broadcast({"type": "passed", "seat": seat})
-                await broadcast_game_state()
-
-            elif action == "play":
-                card_ids = set(msg.get("card_ids", []))
-
-                if not card_ids:
-                    await send_to(seat, {"type": "error", "message": "No cards selected."})
-                    continue
-
-                chosen = [c for c in current_player.hand if c.id in card_ids]
-
-                if len(chosen) != len(card_ids):
-                    await send_to(seat, {
-                        "type": "error",
-                        "message": "Some selected cards weren't found in your hand."
-                    })
-                    continue
-
-                # DEBUG
-                from guan_dan import get_hand_type_and_power as ghtp
-                hand_type, hand_power = ghtp(chosen, game.wild_rank)
-                print(f"🃏 Seat {seat} plays: {[str(c)+('(wild)' if c.is_wild else '') for c in chosen]}")
-                print(f"   wild_rank={game.wild_rank}, hand_type={hand_type}, power={hand_power}")
-                print(f"   table_hand={[str(c) for c in game.table_hand]}")
-
-                success, message = process_player_action(
-                    game, current_player, chosen_cards=chosen, tracker=tracker
-                )
-
-                await broadcast({"type": "action_result", "success": success, "message": message})
-
-                if success:
-                    await broadcast_game_state()
-                    if len(tracker.rankings) == 5:
-                        await handle_round_end()
-                else:
-                    await send_to(seat, {"type": "error", "message": message})
-
-            else:
-                await send_to(seat, {"type": "error", "message": f"Unknown action: {action}"})
-
-    except WebSocketDisconnect:
-        print(f"❌ Player at seat {seat} disconnected.")
-        del connections[seat]
-        await broadcast({
-            "type": "player_disconnected",
-            "seat": seat,
-            "message": f"Player_{seat} disconnected. A bot has taken their seat."
-        })
-        # Hand the seat to a bot for the rest of the match. run_bot persists
-        # across rounds (gated on bot_seats), so we only spawn one driver per
-        # seat even if a later round is still in progress.
-        if game is not None and seat not in bot_seats:
-            import asyncio
-            bot_seats.add(seat)
-            asyncio.create_task(run_bot(seat))
+async def websocket_seat(websocket: WebSocket, seat: int):
+    await get_room("PUBLIC", create=True).join(websocket, seat)
